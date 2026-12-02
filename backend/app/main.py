@@ -6,35 +6,63 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import update
+from sqlalchemy import func, select, update
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.api import health, ingest, leads
+from app.api import batches, health, ingest, leads, settings
 from app.db.database import AsyncSessionLocal, init_db
 from app.db.models import Batch, BatchRow, utcnow
 from app.utils.redact import redact_secrets
 
 
-async def sweep_stale_batches() -> None:
-    """Mark any PROCESSING batches/rows left behind by a restart as FAILED."""
-    async with AsyncSessionLocal() as session:
-        stale_batches = await session.execute(
-            update(Batch)
-            .where(Batch.status == "PROCESSING")
-            .values(status="FAILED", completed_at=utcnow())
-            .returning(Batch.id)
-        )
-        batch_ids = [row[0] for row in stale_batches.all()]
-        if batch_ids:
+async def sweep_stale_batches(session_factory=None) -> int:
+    """Mark PENDING/PROCESSING batches and unfinished rows FAILED and recompute counters."""
+    factory = session_factory or AsyncSessionLocal
+    async with factory() as session:
+        stale_ids = (
             await session.execute(
-                update(BatchRow)
-                .where(
-                    BatchRow.batch_id.in_(batch_ids),
-                    BatchRow.status.in_(["PENDING", "PROCESSING"]),
+                select(Batch.id).where(Batch.status.in_(["PENDING", "PROCESSING"]))
+            )
+        ).scalars().all()
+        if not stale_ids:
+            return 0
+
+        await session.execute(
+            update(BatchRow)
+            .where(
+                BatchRow.batch_id.in_(stale_ids),
+                BatchRow.status.in_(["PENDING", "PROCESSING"]),
+            )
+            .values(status="FAILED", error="Interrupted by server restart")
+        )
+
+        for bid in stale_ids:
+            counts_rows = (
+                await session.execute(
+                    select(BatchRow.status, func.count(BatchRow.id))
+                    .where(BatchRow.batch_id == bid)
+                    .group_by(BatchRow.status)
                 )
-                .values(status="FAILED", error="Interrupted by server restart")
+            ).all()
+            cmap = {st: cnt for st, cnt in counts_rows}
+            succeeded = cmap.get("DONE", 0)
+            failed = cmap.get("FAILED", 0)
+            dups = cmap.get("DUPLICATE", 0)
+            processed = succeeded + failed + dups
+            await session.execute(
+                update(Batch)
+                .where(Batch.id == bid)
+                .values(
+                    status="FAILED",
+                    succeeded_rows=succeeded,
+                    failed_rows=failed,
+                    duplicate_rows=dups,
+                    processed_rows=processed,
+                    completed_at=utcnow(),
+                )
             )
         await session.commit()
+        return len(stale_ids)
 
 
 logger = logging.getLogger(__name__)
@@ -146,6 +174,8 @@ async def unhandled_exception_handler(_request: Request, _exc: Exception):
 app.include_router(health.router)
 app.include_router(ingest.router)
 app.include_router(leads.router)
+app.include_router(settings.router)
+app.include_router(batches.router)
 
 FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 _assets_dir = FRONTEND_DIST / "assets"

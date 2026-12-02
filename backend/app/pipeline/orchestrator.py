@@ -129,6 +129,11 @@ async def process_lead(
         injection_flagged = False
 
         try:
+            ext_deadline = (
+                active_limiter._clock() + max(1.0, overall_deadline_s - 10.0)
+                if priority == "batch"
+                else deadline - 5.0
+            )
             ext_outcome = await asyncio.wait_for(
                 extract_lead(
                     source,
@@ -137,7 +142,7 @@ async def process_lead(
                     limiter=active_limiter,
                     cooldown=active_cooldown,
                     priority=priority,
-                    deadline_monotonic=deadline - 5.0,
+                    deadline_monotonic=ext_deadline,
                 ),
                 timeout=max(1.0, deadline - time.monotonic() - 5.0),
             )

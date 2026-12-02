@@ -350,22 +350,41 @@ async def extract_lead(
             duration_ms=int((time.monotonic() - start) * 1000),
         )
 
-    stage_deadline = start + LLM_TOTAL_BUDGET_S
-    if deadline_monotonic is not None:
-        stage_deadline = min(stage_deadline, deadline_monotonic)
+    is_batch = priority == "batch"
+    stage_deadline: float | None = None
+    if not is_batch:
+        stage_deadline = start + LLM_TOTAL_BUDGET_S
+        if deadline_monotonic is not None:
+            stage_deadline = min(stage_deadline, deadline_monotonic)
 
     repair_error: str | None = None
     for attempt in range(1, 3):
-        remaining = stage_deadline - time.monotonic()
-        if remaining <= 0.2:
-            trace_info["errors"].append("LLM budget exhausted before attempt.")
-            break
-
-        acquired, wait_ms = await limiter.acquire(priority=priority, deadline_monotonic=stage_deadline)
-        trace_info["limiter_wait_ms"] += wait_ms
-        if not acquired:
-            trace_info["errors"].append("RPM limiter wait exceeded remaining deadline.")
-            break
+        now_clock = limiter._clock()
+        if is_batch:
+            limiter_deadline = now_clock + 240.0
+            if deadline_monotonic is not None:
+                limiter_deadline = min(limiter_deadline, deadline_monotonic)
+            acquired, wait_ms = await limiter.acquire(priority=priority, deadline_monotonic=limiter_deadline)
+            trace_info["limiter_wait_ms"] += wait_ms
+            if not acquired:
+                trace_info["errors"].append("RPM limiter wait exceeded batch deadline.")
+                break
+            stage_deadline = time.monotonic() + LLM_TOTAL_BUDGET_S
+            remaining = stage_deadline - time.monotonic()
+            if remaining <= 0.2:
+                trace_info["errors"].append("LLM budget exhausted before attempt.")
+                break
+        else:
+            assert stage_deadline is not None
+            remaining = stage_deadline - time.monotonic()
+            if remaining <= 0.2:
+                trace_info["errors"].append("LLM budget exhausted before attempt.")
+                break
+            acquired, wait_ms = await limiter.acquire(priority=priority, deadline_monotonic=stage_deadline)
+            trace_info["limiter_wait_ms"] += wait_ms
+            if not acquired:
+                trace_info["errors"].append("RPM limiter wait exceeded remaining deadline.")
+                break
 
         trace_info["attempt_count"] = attempt
         prompt = build_extraction_prompt(source, raw_text, repair_error=repair_error)

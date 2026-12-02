@@ -9,7 +9,7 @@ WINDOW_SECONDS = 60.0
 
 
 class InteractiveFirstRpmLimiter:
-    """Sliding-window RPM limiter with interactive-first priority."""
+    """Sliding-window RPM limiter with 70% batch cap and interactive-first priority."""
 
     def __init__(
         self,
@@ -19,6 +19,7 @@ class InteractiveFirstRpmLimiter:
         sleeper: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
         self.rpm = max(1, int(rpm))
+        self.batch_cap = max(1, int(self.rpm * 0.7))
         self._clock = clock or time.monotonic
         self._sleeper = sleeper or asyncio.sleep
         self._timestamps: deque[float] = deque()
@@ -44,13 +45,15 @@ class InteractiveFirstRpmLimiter:
                 async with self._lock:
                     now = self._clock()
                     self._prune(now)
-                    has_room = len(self._timestamps) < self.rpm
+                    cap = self.rpm if is_interactive else self.batch_cap
+                    used = len(self._timestamps)
+                    has_room = used < cap
                     if has_room and (is_interactive or self._waiting_interactive == 0):
                         self._timestamps.append(now)
                         return True, int((now - start) * 1000)
 
                     if not has_room:
-                        wait_s = max(0.001, (self._timestamps[0] + WINDOW_SECONDS) - now)
+                        wait_s = max(0.001, (self._timestamps[used - cap] + WINDOW_SECONDS) - now)
                     else:
                         wait_s = 0.05
 

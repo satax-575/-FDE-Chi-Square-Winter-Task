@@ -1,3 +1,4 @@
+import types
 import asyncio
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.db.database import Base, build_engine
@@ -97,4 +98,44 @@ async def test_eight_concurrent_interactive_leads_all_extract_with_rpm_12(tmp_pa
     assert all(r.status_code == 201 for r in results)
     assert llm.calls == 8
     assert all(r.response.extracted.intent == "SALES" for r in results)
+    assert all("Rule 1" not in r.response.routing_reason for r in results)
+
+
+async def test_fourteen_batch_rows_with_rpm_12_all_extract_on_fake_clock(tmp_path, monkeypatch):
+    import app.pipeline.extract as extract_mod
+    eng = build_engine(f"sqlite+aiosqlite:///{tmp_path / 'batch14.db'}")
+    async with eng.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(eng, expire_on_commit=False, class_=AsyncSession)
+
+    clock = FakeClock()
+    monkeypatch.setattr(extract_mod, "time", types.SimpleNamespace(monotonic=clock, time=clock))
+    limiter = InteractiveFirstRpmLimiter(rpm=12, clock=clock, sleeper=clock.sleep)
+    cooldown = ProviderCooldown(clock=clock)
+    llm = FakeLlmProvider()
+    dns_client = FakeDnsClient()
+    web_client = FakeWebsiteClient()
+
+    async def run_one(idx: int):
+        async with factory() as s:
+            return await process_lead(
+                s,
+                source="email",
+                raw_text=f"Batch lead {idx} from Acme Logistics",
+                priority="batch",
+                llm_provider=llm,
+                dns_client=dns_client,
+                website_client=web_client,
+                limiter=limiter,
+                cooldown=cooldown,
+                overall_deadline_s=300.0,
+            )
+
+    try:
+        results = await asyncio.gather(*[run_one(i) for i in range(14)])
+    finally:
+        await eng.dispose()
+
+    assert all(r.status_code == 201 for r in results)
+    assert llm.calls == 14
     assert all("Rule 1" not in r.response.routing_reason for r in results)
