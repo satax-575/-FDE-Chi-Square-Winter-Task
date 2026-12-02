@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.database import get_db
 from app.pipeline.dedupe import sanitize_text
 from app.pipeline.orchestrator import process_lead
+from app.pipeline.webhook import deliver_webhook_for_lead, schedule_webhook_delivery
 from app.schemas.lead import VALID_SOURCES
 
 router = APIRouter(tags=["ingest"])
@@ -92,6 +93,20 @@ async def _handle_ingest(request: Request, db: AsyncSession):
         dns_client=getattr(request.app.state, "dns_client", None),
         website_client=getattr(request.app.state, "website_client", None),
     )
+
+    if not result.is_duplicate and result.response.status == "AUTO_QUALIFIED":
+        wh_client = getattr(request.app.state, "webhook_http_client", None)
+        if wh_client is not None:
+            await deliver_webhook_for_lead(
+                db,
+                result.response.lead_id,
+                trigger="auto",
+                http_client=wh_client,
+                ssrf_resolver=getattr(request.app.state, "ssrf_resolver", None),
+                backoff_base_s=0.0,
+            )
+        else:
+            schedule_webhook_delivery(result.response.lead_id, trigger="auto")
 
     content = (
         result.response.model_dump()

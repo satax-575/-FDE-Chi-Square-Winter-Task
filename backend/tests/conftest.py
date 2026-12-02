@@ -92,6 +92,8 @@ async def client(db_session: AsyncSession):
     app.state.llm_provider = None
     app.state.dns_client = None
     app.state.website_client = None
+    app.state.webhook_http_client = None
+    app.state.ssrf_resolver = None
 
 
 @pytest.fixture(autouse=True)

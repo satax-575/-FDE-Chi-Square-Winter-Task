@@ -66,7 +66,7 @@ def build_engine(database_url: str | None = None) -> AsyncEngine:
     if clean_url.startswith("sqlite"):
         if ":memory:" in clean_url:
             kwargs["poolclass"] = StaticPool
-        kwargs["connect_args"] = {"check_same_thread": False}
+        kwargs["connect_args"] = {"check_same_thread": False, "timeout": 15}
     else:
         kwargs["connect_args"] = connect_args
     return create_async_engine(clean_url, **kwargs)
