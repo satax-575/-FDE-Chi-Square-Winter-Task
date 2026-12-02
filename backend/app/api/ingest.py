@@ -1,27 +1,18 @@
-import hashlib
 import json
-import re
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.database import get_db
-from app.db.models import Lead, LeadTrace
-from app.schemas.lead import (
-    EnrichmentResult,
-    ExtractedLead,
-    IngestResponse,
-    VALID_SOURCES,
-    iso_utc,
-)
+from app.pipeline.dedupe import sanitize_text
+from app.pipeline.orchestrator import process_lead
+from app.schemas.lead import VALID_SOURCES
 
 router = APIRouter(tags=["ingest"])
 
-MAX_RAW_TEXT_BYTES = 20 * 1024  # 20 KB
-MAX_BODY_BYTES = 512 * 1024  # hard cap on request body (JSON escapes can inflate raw_text)
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+MAX_RAW_TEXT_BYTES = 20 * 1024
+MAX_BODY_BYTES = 512 * 1024
+MAX_EXTERNAL_ID_CHARS = 255
 
 
 def error_response(status_code: int, code: str, message: str, field: str | None = None) -> JSONResponse:
@@ -31,46 +22,14 @@ def error_response(status_code: int, code: str, message: str, field: str | None 
     )
 
 
-def sanitize_text(text: str) -> str:
-    # Drop lone surrogates (valid in JSON "\\ud800", but un-encodable to UTF-8) then control chars/NUL.
-    text = text.encode("utf-8", "ignore").decode("utf-8")
-    return _CONTROL_CHARS_RE.sub("", text)
-
-
-def compute_dedupe_hash(source: str, raw_text: str) -> str:
-    normalized = " ".join(raw_text.strip().lower().split())
-    return hashlib.sha256(f"{source}:{normalized}".encode("utf-8")).hexdigest()
-
-
-def _duplicate_response(existing: Lead) -> JSONResponse:
-    resp = IngestResponse(
-        lead_id=existing.id,
-        status=existing.status,
-        created_at=iso_utc(existing.created_at),
-        extracted=ExtractedLead.model_validate(existing.extracted_json),
-        enrichment=EnrichmentResult.model_validate(existing.enrichment_json),
-        routing_reason=existing.routing_reason,
-        is_duplicate=True,
-    )
-    return JSONResponse(status_code=200, content=resp.model_dump())
-
-
 async def _handle_ingest(request: Request, db: AsyncSession):
-    content_type = (request.headers.get("content-type") or "").lower()
-    if "application/json" not in content_type:
-        return error_response(
-            400,
-            "INVALID_CONTENT_TYPE",
-            "Content-Type must be application/json.",
-            "content-type",
-        )
-
     declared = request.headers.get("content-length")
     if declared and declared.isdigit() and int(declared) > MAX_BODY_BYTES:
         return error_response(400, "RAW_TEXT_TOO_LARGE", "Request body is too large.", "raw_text")
     body_bytes = await request.body()
     if len(body_bytes) > MAX_BODY_BYTES:
         return error_response(400, "RAW_TEXT_TOO_LARGE", "Request body is too large.", "raw_text")
+
     try:
         payload = json.loads(body_bytes.decode("utf-8"))
     except Exception:
@@ -110,65 +69,36 @@ async def _handle_ingest(request: Request, db: AsyncSession):
                 "source",
             )
 
-    dedupe_hash = compute_dedupe_hash(source, cleaned_text)
-    existing = (await db.execute(select(Lead).where(Lead.dedupe_hash == dedupe_hash))).scalar_one_or_none()
-    if existing is not None:
-        return _duplicate_response(existing)
+    external_id = payload.get("external_id")
+    if external_id is not None:
+        if not isinstance(external_id, str):
+            return error_response(400, "INVALID_EXTERNAL_ID", "external_id must be a string.", "external_id")
+        external_id = external_id.strip()
+        if len(external_id) > MAX_EXTERNAL_ID_CHARS:
+            return error_response(
+                400,
+                "INVALID_EXTERNAL_ID",
+                f"external_id exceeds {MAX_EXTERNAL_ID_CHARS} characters.",
+                "external_id",
+            )
 
-    # Day 1 walking-skeleton stub (replaced by real LLM + live enrichment + triage on Day 2)
-    extracted = ExtractedLead(
-        summary=cleaned_text.strip()[:140],
-        intent="UNKNOWN",
-        urgency="LOW",
-        confidence_score=0.0,
-    ).recompute_missing_fields()
-    enrichment = EnrichmentResult()
-    status = "NEEDS_REVIEW"
-    routing_reason = "Day 1 walking-skeleton stub: routed to NEEDS_REVIEW pending Day 2 LLM and enrichment pipeline."
-
-    lead = Lead(
-        dedupe_hash=dedupe_hash,
+    result = await process_lead(
+        db,
         source=source,
         raw_text=cleaned_text,
-        status=status,
-        extracted_json=extracted.model_dump(),
-        enrichment_json=enrichment.model_dump(),
-        routing_reason=routing_reason,
-        extraction_failed=False,
-        injection_flagged=False,
-        webhook_state="NONE",
+        external_id=external_id or None,
+        priority="interactive",
+        llm_provider=getattr(request.app.state, "llm_provider", None),
+        dns_client=getattr(request.app.state, "dns_client", None),
+        website_client=getattr(request.app.state, "website_client", None),
     )
-    db.add(lead)
-    try:
-        await db.flush()
-    except IntegrityError:
-        # Concurrent identical submission won the race on the UNIQUE dedupe_hash.
-        await db.rollback()
-        winner = (await db.execute(select(Lead).where(Lead.dedupe_hash == dedupe_hash))).scalar_one_or_none()
-        if winner is not None:
-            return _duplicate_response(winner)
-        raise
-    db.add(
-        LeadTrace(
-            lead_id=lead.id,
-            stage="INGEST",
-            status="OK",
-            payload_json={"source": source, "length_bytes": len(cleaned_text.encode("utf-8"))},
-            duration_ms=0,
-        )
-    )
-    await db.commit()
-    await db.refresh(lead)
 
-    resp = IngestResponse(
-        lead_id=lead.id,
-        status=lead.status,
-        created_at=iso_utc(lead.created_at),
-        extracted=extracted,
-        enrichment=enrichment,
-        routing_reason=lead.routing_reason,
+    content = (
+        result.response.model_dump()
+        if result.is_duplicate
+        else result.response.model_dump(exclude={"is_duplicate"})
     )
-    return JSONResponse(status_code=201, content=resp.model_dump(exclude_none=False, exclude={"is_duplicate"}))
+    return JSONResponse(status_code=result.status_code, content=content)
 
 
 @router.post("/api/ingest")
