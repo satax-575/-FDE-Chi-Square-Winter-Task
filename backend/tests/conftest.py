@@ -19,7 +19,7 @@ class FakeLlmProvider:
     async def generate_json(self, prompt: str, schema: dict, timeout_s: float) -> LlmRawResult:
         self.calls += 1
         data = self.response_dict or {
-            "contact_name": "Rohan",
+            "contact_name": None,
             "email": None,
             "company_name": "Acme Logistics",
             "company_domain": None,

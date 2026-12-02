@@ -1,3 +1,4 @@
+import pytest
 import json
 from app.pipeline.extract import LlmRawResult, extract_lead
 from app.pipeline.limiter import InteractiveFirstRpmLimiter, ProviderCooldown
@@ -168,3 +169,69 @@ def test_pre_extract_email_punctuation_spaced_and_date_rejection():
 
     r3 = pre_extract_fields("Meeting on 2026-12-02 or 02/12/2026")
     assert r3["phone"] is None
+
+
+async def test_contact_name_inferred_from_email_nulled_without_confidence_cap():
+    payload = {
+        "contact_name": "Rahul",
+        "email": "doc.rahul99@gmail.com",
+        "company_name": None,
+        "company_domain": None,
+        "intent": "SALES",
+        "urgency": "MEDIUM",
+        "budget": None,
+        "summary": "Clinic AI inquiry",
+        "confidence_score": 0.88,
+        "phone": None,
+        "job_title": None,
+    }
+    provider = SequenceProvider([LlmRawResult(ok=True, text=json.dumps(payload))])
+    out = await extract_lead(
+        "email",
+        "reach me at doc.rahul99@gmail.com",
+        provider=provider,
+        limiter=InteractiveFirstRpmLimiter(rpm=60),
+        cooldown=ProviderCooldown(),
+    )
+    assert out.extracted.contact_name is None
+    assert "contact_name" in out.extracted.missing_fields
+    assert out.extracted.confidence_score == 0.88
+    assert out.trace_status == "WARN"
+    assert out.trace_payload["name_nulled"] == "Rahul"
+
+
+@pytest.mark.parametrize(
+    "raw_text,llm_name,expected",
+    [
+        ("I'm Rahul, rahul@acme.io", "Rahul", "Rahul"),
+        ("- Neha, neha@freightpulse.com", "Neha", "Neha"),
+        ("see https://rahul.example.com for details", "Rahul", None),
+        ("Priya Nair here, priya@x.io", "Priya Nair", "Priya Nair"),
+        ("Hi, Priya here from X", "Priya Nair", "Priya Nair"),
+        ("Contact Rahulson about pricing", "Rahul", None),
+    ],
+)
+async def test_contact_name_grounding_cases(raw_text, llm_name, expected):
+    payload = {
+        "contact_name": llm_name,
+        "email": None,
+        "company_name": None,
+        "company_domain": None,
+        "intent": "SALES",
+        "urgency": "MEDIUM",
+        "budget": None,
+        "summary": "Inquiry",
+        "confidence_score": 0.85,
+        "phone": None,
+        "job_title": None,
+    }
+    provider = SequenceProvider([LlmRawResult(ok=True, text=json.dumps(payload))])
+    out = await extract_lead(
+        "email",
+        raw_text,
+        provider=provider,
+        limiter=InteractiveFirstRpmLimiter(rpm=60),
+        cooldown=ProviderCooldown(),
+    )
+    assert out.extracted.contact_name == expected
+    assert out.extracted.confidence_score == 0.85
