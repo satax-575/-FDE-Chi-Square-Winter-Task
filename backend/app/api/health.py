@@ -8,12 +8,12 @@ from app.db.database import get_db
 router = APIRouter(prefix="/api", tags=["health"])
 
 
-@router.get("/health")
+@router.api_route("/health", methods=["GET", "HEAD"])
 async def health_check(
-    deep: int = Query(default=0),
+    deep: bool = Query(default=False),
     db: AsyncSession = Depends(get_db),
 ):
-    if deep == 1:
+    if deep:
         try:
             await db.execute(text("SELECT 1"))
             return {"status": "ok", "db": "connected"}

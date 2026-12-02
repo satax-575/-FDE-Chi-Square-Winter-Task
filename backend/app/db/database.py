@@ -1,3 +1,4 @@
+import logging
 import asyncio
 from collections.abc import AsyncGenerator
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -75,19 +76,23 @@ engine: AsyncEngine = build_engine()
 AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
 
 
-async def init_db(target_engine: AsyncEngine | None = None) -> None:
+logger = logging.getLogger(__name__)
+
+
+async def init_db(target_engine: AsyncEngine | None = None) -> bool:
     from app.db import models  # noqa: F401
     eng = target_engine or engine
     last_exc: Exception | None = None
-    for attempt in range(4):  # Neon free tier scales to zero; first connect can be slow/fail
+    for attempt in range(4):
         try:
             async with eng.begin() as conn:
                 await conn.run_sync(Base.metadata.create_all)
-            return
+            return True
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
             await asyncio.sleep(2 * (attempt + 1))
-    raise last_exc  # type: ignore[misc]
+    logger.error("Database initialization failed after retries: %s", type(last_exc).__name__)
+    return False
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:

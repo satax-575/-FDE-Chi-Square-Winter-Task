@@ -1,3 +1,4 @@
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 from fastapi import FastAPI, Request
@@ -36,10 +37,17 @@ async def sweep_stale_batches() -> None:
         await session.commit()
 
 
+logger = logging.getLogger(__name__)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    await init_db()  # retries internally to tolerate Neon scale-to-zero cold starts
-    await sweep_stale_batches()
+    db_ok = await init_db()
+    if db_ok:
+        try:
+            await sweep_stale_batches()
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Startup batch sweep failed: %s", type(exc).__name__)
     yield
 
 
