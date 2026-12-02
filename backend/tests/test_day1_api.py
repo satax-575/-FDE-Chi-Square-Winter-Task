@@ -1,5 +1,11 @@
+import asyncio
 import pytest
-from app.db.database import normalize_database_url
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.db.database import Base, build_engine, get_db, normalize_database_url
+from app.main import app
+from tests.conftest import FakeDnsClient, FakeLlmProvider, FakeWebsiteClient
 
 
 def test_neon_url_normalization_strips_sslmode_and_channel_binding():
@@ -23,6 +29,13 @@ async def test_health_endpoints(client):
     r_deep = await client.get("/api/health?deep=1")
     assert r_deep.status_code == 200
     assert r_deep.json()["db"] == "connected"
+
+    r_deep_bool = await client.get("/api/health?deep=true")
+    assert r_deep_bool.status_code == 200
+    assert r_deep_bool.json()["db"] == "connected"
+
+    r_head = await client.head("/api/health")
+    assert r_head.status_code == 200
 
 
 async def test_ingest_created_and_duplicate(client):
@@ -74,8 +87,17 @@ async def test_ingest_non_object_malformed_and_wrong_method(client):
     r_bad = await client.post("/api/ingest", content="{bad", headers={"Content-Type": "application/json"})
     assert r_bad.status_code == 400
 
-    r_ct = await client.post("/api/ingest", content="raw_text=hi", headers={"Content-Type": "text/plain"})
-    assert r_ct.status_code == 400
+    r_bad_txt = await client.post("/api/ingest", content="raw_text=hi", headers={"Content-Type": "text/plain"})
+    assert r_bad_txt.status_code == 400 and r_bad_txt.json()["error"]["code"] == "MALFORMED_JSON"
+
+    r_no_ct = await client.post("/api/ingest", content=b'{"raw_text":"no content-type header"}')
+    assert r_no_ct.status_code == 201
+
+    r_txt_json = await client.post("/api/ingest", content=b'{"raw_text":"text plain valid json"}', headers={"Content-Type": "text/plain"})
+    assert r_txt_json.status_code == 201
+
+    r_ext_long = await client.post("/api/ingest", json={"raw_text": "hello", "external_id": "x" * 256})
+    assert r_ext_long.status_code == 400 and r_ext_long.json()["error"]["field"] == "external_id"
 
     r_405 = await client.get("/api/ingest")
     assert r_405.status_code == 405
@@ -86,11 +108,9 @@ async def test_ingest_non_object_malformed_and_wrong_method(client):
     assert r_404.json()["error"]["code"] == "NOT_FOUND"
 
 
-# ---------- regression tests for bugs found in Day 1 review ----------
-
 async def test_ingest_lone_surrogate_does_not_500(client):
     r = await client.post(
-        "/api/ingest", content='{"raw_text": "hi \\ud800 there"}', headers={"Content-Type": "application/json"}
+        "/api/ingest", content=rb'{"raw_text":"hi \ud800 there"}', headers={"Content-Type": "application/json"}
     )
     assert r.status_code == 201
 
@@ -101,14 +121,7 @@ async def test_ingest_oversized_body_rejected(client):
     assert r.json()["error"]["field"] == "raw_text"
 
 
-async def test_ingest_concurrent_identical_returns_one_lead(tmp_path):
-    """Real race: separate session per request on a file DB, 8 identical simultaneous posts."""
-    import asyncio
-    from httpx import ASGITransport, AsyncClient
-    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-    from app.db.database import Base, build_engine, get_db
-    from app.main import app
-
+async def test_ingest_concurrent_identical_returns_one_lead_and_one_llm_call(tmp_path):
     eng = build_engine(f"sqlite+aiosqlite:///{tmp_path / 'race.db'}")
     async with eng.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
@@ -118,18 +131,27 @@ async def test_ingest_concurrent_identical_returns_one_lead(tmp_path):
         async with factory() as session:
             yield session
 
+    fake_llm = FakeLlmProvider()
     app.dependency_overrides[get_db] = per_request_db
+    app.state.llm_provider = fake_llm
+    app.state.dns_client = FakeDnsClient()
+    app.state.website_client = FakeWebsiteClient()
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
             payload = {"source": "dm", "raw_text": "same lead text submitted at once"}
             results = await asyncio.gather(*[ac.post("/api/ingest", json=payload) for _ in range(8)])
     finally:
         app.dependency_overrides.clear()
+        app.state.llm_provider = None
+        app.state.dns_client = None
+        app.state.website_client = None
         await eng.dispose()
+
     codes = sorted(r.status_code for r in results)
     assert set(codes) <= {200, 201}, codes
     assert codes.count(201) == 1, codes
     assert len({r.json()["lead_id"] for r in results}) == 1
+    assert fake_llm.calls == 1
 
 
 async def test_created_at_is_utc_z(client):
