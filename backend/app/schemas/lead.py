@@ -109,3 +109,24 @@ class StatsResponse(BaseModel):
     needs_review: int
     approved: int
     rejected: int
+
+
+class ReviewUpdateRequest(BaseModel):
+    status: Literal["APPROVED", "REJECTED"]
+    contact_name: str | None = None
+    email: str | None = None
+    company_name: str | None = None
+    company_domain: str | None = None
+    intent: LeadIntent | None = None
+    urgency: LeadUrgency | None = None
+    budget: str | None = None
+    summary: str | None = None
+    phone: str | None = None
+    job_title: str | None = None
+
+    @field_validator("status", "intent", "urgency", mode="before")
+    @classmethod
+    def _upper_enums(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return v.strip().upper()
+        return v
