@@ -163,3 +163,61 @@ export async function saveWebhookSetting(url: string): Promise<{ outbound_webhoo
   if (!res.ok) throw new Error(data?.error?.message || 'Failed to save webhook URL');
   return data;
 }
+
+export interface BatchSummary {
+  batch_id: string;
+  filename: string;
+  total_rows: number;
+  processed_rows: number;
+  succeeded_rows: number;
+  failed_rows: number;
+  duplicate_rows: number;
+  status: 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'COMPLETED_WITH_ERRORS' | 'FAILED';
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface BatchRowItem {
+  row_index: number;
+  external_id: string | null;
+  status: 'PENDING' | 'PROCESSING' | 'DONE' | 'FAILED' | 'DUPLICATE';
+  lead_id: string | null;
+  lead_status: 'AUTO_QUALIFIED' | 'NEEDS_REVIEW' | 'APPROVED' | 'REJECTED' | null;
+  error: string | null;
+}
+
+export interface BatchDetail extends BatchSummary {
+  rows: BatchRowItem[];
+}
+
+export interface BatchCreateResponse {
+  batch_id: string;
+  total_rows: number;
+  status: string;
+}
+
+export async function uploadBatchCsv(file: File): Promise<BatchCreateResponse> {
+  const form = new FormData();
+  form.append('file', file);
+  const res = await fetch('/api/batches', {
+    method: 'POST',
+    body: form,
+  });
+  const data = await parseJsonSafe(res);
+  if (!res.ok) throw new Error(data?.error?.message || 'CSV upload failed');
+  return data;
+}
+
+export async function fetchBatches(): Promise<{ items: BatchSummary[] }> {
+  const res = await fetch('/api/batches');
+  const data = await parseJsonSafe(res);
+  if (!res.ok) throw new Error(data?.error?.message || 'Failed to load batches');
+  return data;
+}
+
+export async function fetchBatchDetail(batchId: string): Promise<BatchDetail> {
+  const res = await fetch(`/api/batches/${encodeURIComponent(batchId)}`);
+  const data = await parseJsonSafe(res);
+  if (!res.ok) throw new Error(data?.error?.message || 'Failed to load batch status');
+  return data;
+}

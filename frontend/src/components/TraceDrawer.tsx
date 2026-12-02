@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { fetchLeadDetail, LeadDetail, retryWebhook, reviewLead } from '../api/client';
 import { StatusBadge } from './StatusBadge';
 
@@ -26,12 +26,15 @@ export function TraceDrawer({ leadId, onClose, onUpdated }: Props) {
   const [phone, setPhone] = useState('');
   const [jobTitle, setJobTitle] = useState('');
   const [summary, setSummary] = useState('');
+  const latestIdRef = useRef<string | null>(null);
 
   const load = async (id: string) => {
+    latestIdRef.current = id;
     setLoading(true);
     setErr(null);
     try {
       const d = await fetchLeadDetail(id);
+      if (latestIdRef.current !== id) return;
       setDetail(d);
       setContactName(d.extracted.contact_name || '');
       setEmail(d.extracted.email || '');
@@ -44,9 +47,10 @@ export function TraceDrawer({ leadId, onClose, onUpdated }: Props) {
       setJobTitle(d.extracted.job_title || '');
       setSummary(d.extracted.summary || '');
     } catch (e) {
+      if (latestIdRef.current !== id) return;
       setErr(e instanceof Error ? e.message : 'Failed to load lead');
     } finally {
-      setLoading(false);
+      if (latestIdRef.current === id) setLoading(false);
     }
   };
 
@@ -55,6 +59,7 @@ export function TraceDrawer({ leadId, onClose, onUpdated }: Props) {
       setActionMsg(null);
       load(leadId);
     } else {
+      latestIdRef.current = null;
       setDetail(null);
     }
   }, [leadId]);

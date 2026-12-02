@@ -1,9 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
 import { fetchLeads, fetchStats, LeadItem, Stats } from './api/client';
+import { BulkCsvUpload } from './components/BulkCsvUpload';
 import { LeadsTable } from './components/LeadsTable';
 import { SingleLeadForm } from './components/SingleLeadForm';
 import { TraceDrawer } from './components/TraceDrawer';
 import { WebhookSettings } from './components/WebhookSettings';
+
+function hasBatchHash(): boolean {
+  return /^#batch=[A-Za-z0-9-]+$/.test(window.location.hash);
+}
 
 export default function App() {
   const [stats, setStats] = useState<Stats>({
@@ -22,7 +27,18 @@ export default function App() {
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [loading, setLoading] = useState(true);
   const [selectedLeadId, setSelectedLeadId] = useState<string | null>(null);
+  const [intakeTab, setIntakeTab] = useState<'single' | 'csv'>(() =>
+    hasBatchHash() ? 'csv' : 'single',
+  );
   const pageSize = 20;
+
+  useEffect(() => {
+    const onHash = () => {
+      if (hasBatchHash()) setIntakeTab('csv');
+    };
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
 
   useEffect(() => {
     const t = window.setTimeout(() => setDebouncedQuery(searchQuery), 250);
@@ -91,7 +107,44 @@ export default function App() {
       )}
 
       <WebhookSettings />
-      <SingleLeadForm onCreated={() => refreshAll(false)} />
+
+      <section className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div className="flex border-b border-slate-200 bg-slate-50 px-4 pt-3 gap-2">
+          <button
+            type="button"
+            onClick={() => setIntakeTab('single')}
+            className={`px-4 py-2 text-sm font-semibold rounded-t-lg border-b-2 transition ${
+              intakeTab === 'single'
+                ? 'border-indigo-600 text-indigo-700 bg-white'
+                : 'border-transparent text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Single Lead
+          </button>
+          <button
+            type="button"
+            onClick={() => setIntakeTab('csv')}
+            className={`px-4 py-2 text-sm font-semibold rounded-t-lg border-b-2 transition ${
+              intakeTab === 'csv'
+                ? 'border-indigo-600 text-indigo-700 bg-white'
+                : 'border-transparent text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Bulk CSV Upload
+          </button>
+        </div>
+        <div className="p-4">
+          {intakeTab === 'single' ? (
+            <SingleLeadForm onCreated={() => refreshAll(false)} />
+          ) : (
+            <BulkCsvUpload
+              onBatchUpdated={() => refreshAll(false)}
+              onSelectLead={setSelectedLeadId}
+            />
+          )}
+        </div>
+      </section>
+
       <LeadsTable
         items={items}
         total={total}
