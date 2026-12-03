@@ -33,7 +33,25 @@ The quickest check, a single line that works in any shell:
 curl -i -X POST https://fde-chi-square-winter-task.onrender.com/api/ingest -H "Content-Type: application/json" -d '{"source":"email","raw_text":"Hi, Rohan from Acme Logistics (rohan@acmelogistics.io). Need invoice automation ASAP, budget $8k."}'
 ```
 
-On Windows PowerShell use `curl.exe` (plain `curl` is an alias for something else) and keep the JSON in single quotes. Invalid input returns HTTP 400 with `{"error": {"code", "message", "field"}}`.
+**Mac, Linux, Git Bash or WSL:** run the command above as written.
+
+**Windows PowerShell (5.1 and 7+):** use `curl.exe` (plain `curl` is an alias for something else) and pipe the JSON in, so no quote escaping is needed:
+
+```powershell
+'{"source":"email","raw_text":"Hi, Rohan from Acme Logistics (rohan@acmelogistics.io). Need invoice automation ASAP, budget $8k."}' | curl.exe -i -X POST https://fde-chi-square-winter-task.onrender.com/api/ingest -H "Content-Type: application/json" --data-binary "@-"
+```
+
+**cmd.exe or any other shell:** save the JSON below as `payload.json` in a text editor, then send the file, which avoids quoting problems:
+
+```json
+{"source":"email","raw_text":"Hi, Rohan from Acme Logistics (rohan@acmelogistics.io). Need invoice automation ASAP, budget $8k."}
+```
+
+```bat
+curl -i -X POST https://fde-chi-square-winter-task.onrender.com/api/ingest -H "Content-Type: application/json" --data-binary "@payload.json"
+```
+
+Invalid input returns HTTP 400 with `{"error": {"code", "message", "field"}}`.
 
 More examples:
 
