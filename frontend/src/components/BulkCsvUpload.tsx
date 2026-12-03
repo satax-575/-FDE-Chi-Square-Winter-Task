@@ -333,7 +333,9 @@ export function BulkCsvUpload({ onBatchUpdated, onSelectLead }: Props) {
                         <span className="text-slate-400">—</span>
                       )}
                     </td>
-                    <td className="py-2 px-3 text-rose-700">{r.error || '—'}</td>
+                    <td className={`py-2 px-3 ${r.error ? 'text-rose-700' : 'text-slate-500'}`}>
+                   {r.error || (r.status === 'DUPLICATE' ? 'Already ingested (duplicate of an existing lead)' : '—')}
+                  </td>
                   </tr>
                 ))}
               </tbody>
