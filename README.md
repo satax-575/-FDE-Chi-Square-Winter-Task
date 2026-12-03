@@ -11,7 +11,7 @@ An open-access B2B lead intake and triage service that turns messy inbound messa
 
 1. Open the live app. Click **Sample 1**, then **Submit & Triage Lead**. You should see `AUTO_QUALIFIED`, with the live DNS and website check results.
 2. Click **Sample 2** (a Gmail sender). You should see `NEEDS_REVIEW`. Open it in the table, edit a field, and click **Approve**.
-3. Open the **Bulk CSV Upload** tab, download the sample CSV, and upload it. Watch each row's status update. A 25-row file takes about 3 minutes because of the LLM rate limit.
+3. Open the **Bulk CSV Upload** tab, download the sample CSV, and upload it. Watch each row's status update. A 25-row file takes about 3 minutes because of the LLM rate limit. Uploading the same file twice marks the rows as duplicates; that is the dedupe working.
 4. Paste a webhook.site URL into the **Outbound Webhook** box. Auto-qualified and approved leads are POSTed there, and a failed delivery can be retried from the lead's trace drawer.
 
 ## How It Works
