@@ -13,6 +13,7 @@ from app.pipeline.dedupe import compute_dedupe_hash, dedupe_lock_manager, saniti
 from app.pipeline.enrich import DnsClient, WebsiteClient, enrich_lead
 from app.pipeline.extract import (
     GeminiProvider,
+    GroqProvider,
     LlmProvider,
     build_fallback_entity,
     extract_lead,
@@ -22,7 +23,7 @@ from app.pipeline.triage import route_lead
 from app.schemas.lead import EnrichmentResult, ExtractedLead, IngestResponse, iso_utc
 from app.utils.redact import redact_secrets
 
-INGEST_OVERALL_DEADLINE_S = 25.0
+INGEST_OVERALL_DEADLINE_S = 28.0
 MAX_TRACE_PAYLOAD_BYTES = 8 * 1024
 
 _shared_limiter = InteractiveFirstRpmLimiter(rpm=get_settings().llm_rpm)
@@ -77,6 +78,7 @@ async def process_lead(
     dedupe_hash = compute_dedupe_hash(source, cleaned_text)
 
     provider = llm_provider or GeminiProvider()
+    backup_provider = GroqProvider() if (llm_provider is None and get_settings().groq_api_key) else None
     active_limiter = limiter or _shared_limiter
     active_cooldown = cooldown or _shared_cooldown
 
@@ -143,6 +145,7 @@ async def process_lead(
                     cooldown=active_cooldown,
                     priority=priority,
                     deadline_monotonic=ext_deadline,
+                    backup_provider=backup_provider,
                 ),
                 timeout=max(1.0, deadline - time.monotonic() - 5.0),
             )

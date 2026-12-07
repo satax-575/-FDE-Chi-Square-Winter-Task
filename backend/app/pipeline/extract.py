@@ -20,8 +20,8 @@ from app.utils.pre_extract import _EMAIL_FIND_RE, _SPACED_EMAIL_RE, _URL_FIND_RE
 from app.utils.redact import redact_secrets
 
 MAX_LLM_CHARS = 8000
-LLM_PER_ATTEMPT_TIMEOUT_S = 6.0
-LLM_TOTAL_BUDGET_S = 12.0
+LLM_PER_ATTEMPT_TIMEOUT_S = 9.0
+LLM_TOTAL_BUDGET_S = 15.0
 
 _CLOSE_TAG_RE = re.compile(r"</lead_input>", re.IGNORECASE)
 
@@ -203,6 +203,100 @@ class GeminiProvider:
             )
 
 
+class GroqProvider:
+    name = "groq"
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        settings = get_settings()
+        self.api_key = api_key if api_key is not None else settings.groq_api_key
+        self.model = model if model is not None else settings.groq_model
+        self._http_client = http_client
+
+    async def generate_json(
+        self, prompt: str, schema: dict[str, Any], timeout_s: float
+    ) -> LlmRawResult:
+        if not self.api_key:
+            return LlmRawResult(
+                ok=False,
+                error="GROQ_API_KEY is not configured.",
+                is_provider_failure=True,
+                skip_repair=True,
+            )
+
+        url = "https://api.groq.com/openai/v1/chat/completions"
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+        }
+        schema_keys = ", ".join(schema.get("required") or [])
+        body = {
+            "model": self.model,
+            "temperature": 0.0,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "Return ONLY a single valid JSON object with exactly these keys: "
+                        f"{schema_keys}. Use null for missing optional fields."
+                    ),
+                },
+                {"role": "user", "content": prompt},
+            ],
+        }
+        try:
+            if self._http_client is not None:
+                resp = await self._http_client.post(url, headers=headers, json=body, timeout=timeout_s)
+            else:
+                async with httpx.AsyncClient() as client:
+                    resp = await client.post(url, headers=headers, json=body, timeout=timeout_s)
+        except httpx.TimeoutException:
+            return LlmRawResult(ok=False, error="Groq request timed out.", is_provider_failure=True)
+        except Exception as exc:
+            return LlmRawResult(
+                ok=False,
+                error=redact_secrets(f"Groq transport error: {type(exc).__name__}: {exc}"),
+                is_provider_failure=True,
+            )
+
+        if resp.status_code == 429:
+            return LlmRawResult(
+                ok=False,
+                http_status=429,
+                error="Groq rate limit exceeded (429).",
+                is_provider_failure=True,
+            )
+        if resp.status_code >= 400:
+            return LlmRawResult(
+                ok=False,
+                http_status=resp.status_code,
+                error=redact_secrets(f"Groq HTTP {resp.status_code}: {resp.text[:200]}"),
+                is_provider_failure=resp.status_code >= 500 or resp.status_code in {401, 403},
+            )
+
+        try:
+            data = resp.json()
+            choices = data.get("choices") or []
+            if not choices:
+                return LlmRawResult(ok=False, error="Groq returned no choices.", skip_repair=True)
+            text = ((choices[0].get("message") or {}).get("content") or "").strip()
+            if text.startswith("```"):
+                text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE | re.DOTALL).strip()
+            if not text:
+                return LlmRawResult(ok=False, error="Groq returned empty output text.", skip_repair=True)
+            return LlmRawResult(ok=True, text=text, http_status=resp.status_code)
+        except Exception as exc:
+            return LlmRawResult(
+                ok=False,
+                error=redact_secrets(f"Failed to parse Groq envelope: {type(exc).__name__}"),
+            )
+
+
 def detect_prompt_injection(raw_text: str) -> list[str]:
     return [pat.pattern for pat in _INJECTION_PATTERNS if pat.search(raw_text)]
 
@@ -312,6 +406,44 @@ def build_fallback_entity(raw_text: str) -> ExtractedLead:
     return guarded
 
 
+def _parse_and_guard_output(
+    raw_text_out: str | None,
+    raw_text: str,
+    trace_info: dict[str, Any],
+    injection_flagged: bool,
+    start: float,
+) -> tuple[ExtractionOutcome | None, str | None]:
+    try:
+        parsed_obj = json.loads(raw_text_out or "")
+        if not isinstance(parsed_obj, dict):
+            raise ValueError("LLM output JSON was not an object.")
+        if isinstance(parsed_obj.get("intent"), str):
+            parsed_obj["intent"] = parsed_obj["intent"].strip().upper()
+        if isinstance(parsed_obj.get("urgency"), str):
+            parsed_obj["urgency"] = parsed_obj["urgency"].strip().upper()
+        extracted = ExtractedLead.model_validate(parsed_obj)
+    except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+        return None, redact_secrets(f"Schema validation failed: {str(exc)[:220]}")
+
+    extracted, nulled = apply_hallucination_guards(extracted, raw_text)
+    name_nulled = ground_contact_name(extracted, raw_text)
+    trace_info["nulled_fields"] = nulled
+    if name_nulled is not None:
+        trace_info["name_nulled"] = name_nulled
+    status = "WARN" if (nulled or name_nulled is not None or injection_flagged or trace_info["errors"]) else "OK"
+    return (
+        ExtractionOutcome(
+            extracted=extracted,
+            extraction_failed=False,
+            injection_flagged=injection_flagged,
+            trace_status=status,
+            trace_payload=trace_info,
+            duration_ms=int((time.monotonic() - start) * 1000),
+        ),
+        None,
+    )
+
+
 async def extract_lead(
     source: str,
     raw_text: str,
@@ -321,6 +453,7 @@ async def extract_lead(
     cooldown: ProviderCooldown,
     priority: Priority = "interactive",
     deadline_monotonic: float | None = None,
+    backup_provider: LlmProvider | None = None,
 ) -> ExtractionOutcome:
     start = time.monotonic()
     injection_flagged = bool(detect_prompt_injection(raw_text))
@@ -332,25 +465,19 @@ async def extract_lead(
         "limiter_wait_ms": 0,
         "cooldown_active": False,
         "fallback_used": False,
+        "failover_used": False,
         "injection_flagged": injection_flagged,
         "nulled_fields": {},
         "errors": [],
     }
 
+    is_batch = priority == "batch"
+    skip_primary = False
     if cooldown.is_cooling_down():
         trace_info["cooldown_active"] = True
-        trace_info["fallback_used"] = True
         trace_info["errors"].append("Provider in 60s cooldown after consecutive failures.")
-        return ExtractionOutcome(
-            extracted=build_fallback_entity(raw_text),
-            extraction_failed=True,
-            injection_flagged=injection_flagged,
-            trace_status="WARN",
-            trace_payload=trace_info,
-            duration_ms=int((time.monotonic() - start) * 1000),
-        )
+        skip_primary = True
 
-    is_batch = priority == "batch"
     stage_deadline: float | None = None
     if not is_batch:
         stage_deadline = start + LLM_TOTAL_BUDGET_S
@@ -358,87 +485,89 @@ async def extract_lead(
             stage_deadline = min(stage_deadline, deadline_monotonic)
 
     repair_error: str | None = None
-    for attempt in range(1, 3):
-        now_clock = limiter._clock()
-        if is_batch:
-            limiter_deadline = now_clock + 240.0
-            if deadline_monotonic is not None:
-                limiter_deadline = min(limiter_deadline, deadline_monotonic)
-            acquired, wait_ms = await limiter.acquire(priority=priority, deadline_monotonic=limiter_deadline)
-            trace_info["limiter_wait_ms"] += wait_ms
-            if not acquired:
-                trace_info["errors"].append("RPM limiter wait exceeded batch deadline.")
-                break
-            stage_deadline = time.monotonic() + LLM_TOTAL_BUDGET_S
-            remaining = stage_deadline - time.monotonic()
-            if remaining <= 0.2:
-                trace_info["errors"].append("LLM budget exhausted before attempt.")
-                break
+    if not skip_primary:
+        for attempt in range(1, 3):
+            now_clock = limiter._clock()
+            if is_batch:
+                limiter_deadline = now_clock + 240.0
+                if deadline_monotonic is not None:
+                    limiter_deadline = min(limiter_deadline, deadline_monotonic)
+                acquired, wait_ms = await limiter.acquire(priority=priority, deadline_monotonic=limiter_deadline)
+                trace_info["limiter_wait_ms"] += wait_ms
+                if not acquired:
+                    trace_info["errors"].append("RPM limiter wait exceeded batch deadline.")
+                    break
+                stage_deadline = time.monotonic() + LLM_TOTAL_BUDGET_S
+                remaining = stage_deadline - time.monotonic()
+                if remaining <= 0.2:
+                    trace_info["errors"].append("LLM budget exhausted before attempt.")
+                    break
+            else:
+                assert stage_deadline is not None
+                remaining = stage_deadline - time.monotonic()
+                if remaining <= 0.2:
+                    trace_info["errors"].append("LLM budget exhausted before attempt.")
+                    break
+                acquired, wait_ms = await limiter.acquire(priority=priority, deadline_monotonic=stage_deadline)
+                trace_info["limiter_wait_ms"] += wait_ms
+                if not acquired:
+                    trace_info["errors"].append("RPM limiter wait exceeded remaining deadline.")
+                    break
+
+            trace_info["attempt_count"] = attempt
+            prompt = build_extraction_prompt(source, raw_text, repair_error=repair_error)
+            per_call_timeout = min(LLM_PER_ATTEMPT_TIMEOUT_S, max(0.5, stage_deadline - time.monotonic()))
+            raw_res = await provider.generate_json(prompt, EXTRACTION_JSON_SCHEMA, per_call_timeout)
+
+            if not raw_res.ok:
+                err_msg = redact_secrets(raw_res.error or "Unknown LLM error")
+                trace_info["errors"].append(f"Attempt {attempt}: {err_msg}")
+                if raw_res.is_provider_failure:
+                    cooldown.record_failure()
+                if raw_res.skip_repair:
+                    break
+                if raw_res.is_provider_failure and backup_provider is not None:
+                    break
+                if raw_res.http_status == 429 and attempt == 1:
+                    wait_s = raw_res.retry_after_s if raw_res.retry_after_s is not None else 1.0
+                    if wait_s <= max(0.0, stage_deadline - time.monotonic() - 1.0):
+                        await asyncio.sleep(wait_s)
+                        continue
+                    break
+                if cooldown.is_cooling_down():
+                    break
+                repair_error = err_msg
+                continue
+
+            cooldown.record_success()
+            outcome, parse_err = _parse_and_guard_output(
+                raw_res.text, raw_text, trace_info, injection_flagged, start
+            )
+            if outcome is not None:
+                return outcome
+            trace_info["errors"].append(f"Attempt {attempt}: {parse_err}")
+            repair_error = parse_err
+
+    if backup_provider is not None:
+        if is_batch or deadline_monotonic is None:
+            backup_timeout = LLM_PER_ATTEMPT_TIMEOUT_S
         else:
-            assert stage_deadline is not None
-            remaining = stage_deadline - time.monotonic()
-            if remaining <= 0.2:
-                trace_info["errors"].append("LLM budget exhausted before attempt.")
-                break
-            acquired, wait_ms = await limiter.acquire(priority=priority, deadline_monotonic=stage_deadline)
-            trace_info["limiter_wait_ms"] += wait_ms
-            if not acquired:
-                trace_info["errors"].append("RPM limiter wait exceeded remaining deadline.")
-                break
-
-        trace_info["attempt_count"] = attempt
-        prompt = build_extraction_prompt(source, raw_text, repair_error=repair_error)
-        per_call_timeout = min(LLM_PER_ATTEMPT_TIMEOUT_S, max(0.5, stage_deadline - time.monotonic()))
-        raw_res = await provider.generate_json(prompt, EXTRACTION_JSON_SCHEMA, per_call_timeout)
-
-        if not raw_res.ok:
-            err_msg = redact_secrets(raw_res.error or "Unknown LLM error")
-            trace_info["errors"].append(f"Attempt {attempt}: {err_msg}")
-            if raw_res.is_provider_failure:
-                cooldown.record_failure()
-            if raw_res.skip_repair:
-                break
-            if raw_res.http_status == 429 and attempt == 1:
-                wait_s = raw_res.retry_after_s if raw_res.retry_after_s is not None else 1.0
-                if wait_s <= max(0.0, stage_deadline - time.monotonic() - 1.0):
-                    await asyncio.sleep(wait_s)
-                    continue
-                break
-            if cooldown.is_cooling_down():
-                break
-            repair_error = err_msg
-            continue
-
-        cooldown.record_success()
-        try:
-            parsed_obj = json.loads(raw_res.text or "")
-            if not isinstance(parsed_obj, dict):
-                raise ValueError("LLM output JSON was not an object.")
-            if isinstance(parsed_obj.get("intent"), str):
-                parsed_obj["intent"] = parsed_obj["intent"].strip().upper()
-            if isinstance(parsed_obj.get("urgency"), str):
-                parsed_obj["urgency"] = parsed_obj["urgency"].strip().upper()
-            extracted = ExtractedLead.model_validate(parsed_obj)
-        except (json.JSONDecodeError, ValidationError, ValueError) as exc:
-            err_msg = redact_secrets(f"Schema validation failed: {str(exc)[:220]}")
-            trace_info["errors"].append(f"Attempt {attempt}: {err_msg}")
-            repair_error = err_msg
-            continue
-
-        extracted, nulled = apply_hallucination_guards(extracted, raw_text)
-        name_nulled = ground_contact_name(extracted, raw_text)
-        trace_info["nulled_fields"] = nulled
-        if name_nulled is not None:
-            trace_info["name_nulled"] = name_nulled
-        status = "WARN" if (nulled or name_nulled is not None or injection_flagged or trace_info["errors"]) else "OK"
-        return ExtractionOutcome(
-            extracted=extracted,
-            extraction_failed=False,
-            injection_flagged=injection_flagged,
-            trace_status=status,
-            trace_payload=trace_info,
-            duration_ms=int((time.monotonic() - start) * 1000),
-        )
+            backup_timeout = min(LLM_PER_ATTEMPT_TIMEOUT_S, max(2.0, deadline_monotonic - time.monotonic()))
+        backup_prompt = build_extraction_prompt(source, raw_text)
+        backup_res = await backup_provider.generate_json(backup_prompt, EXTRACTION_JSON_SCHEMA, backup_timeout)
+        if backup_res.ok:
+            trace_info["failover_used"] = True
+            trace_info["provider"] = backup_provider.name
+            trace_info["model"] = backup_provider.model
+            outcome, parse_err = _parse_and_guard_output(
+                backup_res.text, raw_text, trace_info, injection_flagged, start
+            )
+            if outcome is not None:
+                return outcome
+            trace_info["errors"].append(f"Backup ({backup_provider.name}): {parse_err}")
+        else:
+            err_msg = redact_secrets(backup_res.error or "Unknown backup LLM error")
+            trace_info["errors"].append(f"Backup ({backup_provider.name}): {err_msg}")
 
     trace_info["fallback_used"] = True
     return ExtractionOutcome(

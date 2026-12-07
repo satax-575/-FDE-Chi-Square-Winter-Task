@@ -235,3 +235,76 @@ async def test_contact_name_grounding_cases(raw_text, llm_name, expected):
     )
     assert out.extracted.contact_name == expected
     assert out.extracted.confidence_score == 0.85
+
+
+async def test_failover_to_backup_provider_when_primary_times_out():
+    primary = SequenceProvider([LlmRawResult(ok=False, error="Gemini request timed out.", is_provider_failure=True)])
+    backup_payload = {
+        "contact_name": "Mira Example",
+        "email": "mira@stripe.com",
+        "company_name": "Stripe",
+        "company_domain": "stripe.com",
+        "intent": "SALES",
+        "urgency": "HIGH",
+        "budget": "$12k",
+        "summary": "Quote for invoice automation.",
+        "confidence_score": 0.92,
+        "phone": None,
+        "job_title": None,
+    }
+    backup = SequenceProvider([LlmRawResult(ok=True, text=json.dumps(backup_payload))])
+    backup.name = "groq"
+    backup.model = "openai/gpt-oss-20b"
+
+    out = await extract_lead(
+        "email",
+        "I'm Mira Example from Stripe (stripe.com), mira@stripe.com. Budget $12k.",
+        provider=primary,
+        backup_provider=backup,
+        limiter=InteractiveFirstRpmLimiter(rpm=6000),
+        cooldown=ProviderCooldown(),
+    )
+    assert out.extraction_failed is False
+    assert out.trace_payload["failover_used"] is True
+    assert out.trace_payload["provider"] == "groq"
+    assert out.extracted.company_name == "Stripe"
+    assert primary.calls == 1
+    assert backup.calls == 1
+
+
+async def test_failover_to_backup_provider_when_primary_in_cooldown():
+    primary = SequenceProvider([])
+    cooldown = ProviderCooldown(failure_threshold=3, cooldown_seconds=60.0)
+    for _ in range(3):
+        cooldown.record_failure()
+    backup_payload = {
+        "contact_name": None,
+        "email": "ops@acme.io",
+        "company_name": "Acme",
+        "company_domain": "acme.io",
+        "intent": "SALES",
+        "urgency": "MEDIUM",
+        "budget": None,
+        "summary": "Inbound sales inquiry from Acme.",
+        "confidence_score": 0.85,
+        "phone": None,
+        "job_title": None,
+    }
+    backup = SequenceProvider([LlmRawResult(ok=True, text=json.dumps(backup_payload))])
+    backup.name = "groq"
+    backup.model = "openai/gpt-oss-20b"
+
+    out = await extract_lead(
+        "email",
+        "Hello from Acme (acme.io), reach me at ops@acme.io",
+        provider=primary,
+        backup_provider=backup,
+        limiter=InteractiveFirstRpmLimiter(rpm=6000),
+        cooldown=cooldown,
+    )
+    assert out.extraction_failed is False
+    assert out.trace_payload["cooldown_active"] is True
+    assert out.trace_payload["failover_used"] is True
+    assert out.trace_payload["provider"] == "groq"
+    assert primary.calls == 0
+    assert backup.calls == 1
